@@ -258,6 +258,32 @@ private:
     // Copy of the destination used as the input of an upper blur layer that cross-fades with it.
     sk_sp<SkSurface> mBlurInputCopySurface;
 
+    // What lies behind the lowest blurring layer, kept while it stays the same so it is neither
+    // drawn nor blurred again: an open shade over an unchanged home screen. The key is the
+    // display and every layer below, with each buffer identified by its id and frame number.
+    // debug.sf.blur_cache=0 turns the cache off.
+    struct BackdropKey {
+        DisplaySettings display;
+        std::vector<LayerSettings> layers; // buffers and fences cleared, see buffers
+        std::vector<std::pair<uint64_t, uint64_t>> buffers; // buffer id, frame number
+        bool operator==(const BackdropKey& other) const {
+            return buffers == other.buffers && display == other.display &&
+                    layers == other.layers;
+        }
+    };
+    // The previous frame's key, so content is stored only once it has stayed for two frames.
+    BackdropKey mLastBackdropKey;
+    bool mLastBackdropKeyValid = false;
+    BackdropKey mBackdropKey;
+    bool mBackdropValid = false;
+    sk_sp<SkSurface> mBackdropInput;
+    sk_sp<SkImage> mBackdropInputImage;
+    // The lowest blurring layer's background blur of mBackdropInput, for one radius and rect.
+    sk_sp<SkSurface> mBackdropBlur;
+    sk_sp<SkImage> mBackdropBlurImage;
+    uint32_t mBackdropBlurRadius = 0;
+    SkRect mBackdropBlurRect = SkRect::MakeEmpty();
+
     // Object to capture commands send to Skia.
     std::unique_ptr<SkiaCapture> mCapture;
 

@@ -51,6 +51,7 @@
 #include <SkString.h>
 #include <SkSurface.h>
 #include <SkTileMode.h>
+#include <android-base/properties.h>
 #include <android-base/stringprintf.h>
 #include <android/ipcrenderbuffer/RenderBufferHelpers.h>
 #include <common/FlagManager.h>
@@ -1061,6 +1062,68 @@ void SkiaRenderEngine::drawLayersInternal(
         }
     }
 
+    // Reuse what lies behind the lowest blurring layer while it stays the same.
+    size_t backdropIndex = layers.size();
+    bool backdropHit = false;
+    bool backdropStore = false;
+    // Screenshots, such as region sampling's, neither use nor disturb the display's cache.
+    const bool screenshot = display.namePlusId.starts_with("ScreenCapture") ||
+            display.namePlusId.starts_with("RegionSampling");
+    if (!screenshot && mBlurFilter && !mInProtectedContext && !mCapture->isCaptureRunning() &&
+        android::base::GetBoolProperty("debug.sf.blur_cache", true)) {
+        for (size_t i = 0; i < layers.size(); i++) {
+            if (layerSamplesBehind(layers[i], ctModifiesAlpha)) {
+                backdropIndex = i;
+                break;
+            }
+        }
+    }
+    bool backdropCacheable = backdropIndex > 0 && backdropIndex < layers.size() &&
+            (blurCompositionLayer == nullptr || blurCompositionLayer == &layers[backdropIndex]);
+    BackdropKey backdropKey;
+    if (backdropCacheable) {
+        SFTRACE_NAME("BackdropKey");
+        backdropKey.display = display;
+        backdropKey.layers.reserve(backdropIndex);
+        backdropKey.buffers.reserve(backdropIndex);
+        for (size_t i = 0; i < backdropIndex; i++) {
+            LayerSettings settings = layers[i];
+            if (settings.postProcessEffect) {
+                backdropCacheable = false;
+                break;
+            }
+            const uint64_t id =
+                    settings.source.buffer.buffer ? settings.source.buffer.buffer->getId() : 0;
+            backdropKey.buffers.emplace_back(id, settings.source.buffer.frameNumber);
+            settings.source.buffer.buffer = nullptr;
+            settings.source.buffer.fence = nullptr;
+            backdropKey.layers.push_back(std::move(settings));
+        }
+    }
+    if (backdropCacheable) {
+        backdropHit = mBackdropValid && mBackdropInput && mBackdropInputImage &&
+                mBackdropInput->imageInfo() == activeSurface->imageInfo() &&
+                mBackdropInput->recordingContext() == activeSurface->recordingContext() &&
+                mBackdropKey == backdropKey;
+        if (!backdropHit) {
+            mBackdropValid = false;
+            mBackdropBlurImage = nullptr;
+            backdropStore = mLastBackdropKeyValid && mLastBackdropKey == backdropKey;
+            if (backdropStore) {
+                mBackdropKey = backdropKey;
+            }
+        }
+        mLastBackdropKey = std::move(backdropKey);
+        mLastBackdropKeyValid = true;
+    } else {
+        backdropIndex = layers.size();
+        if (!screenshot) {
+            mLastBackdropKeyValid = false;
+            mBackdropValid = false;
+            mBackdropBlurImage = nullptr;
+        }
+    }
+
     AutoSaveRestore surfaceAutoSaveRestore(canvas);
 
     if (mRenderDocCaptureNextFrame) {
@@ -1074,7 +1137,13 @@ void SkiaRenderEngine::drawLayersInternal(
     if (kPrintLayerSettings) {
         logSettings(display);
     }
+    size_t layerIndex = 0;
     for (const auto& layer : layers) {
+        const size_t index = layerIndex++;
+        if (backdropHit && index < backdropIndex) {
+            // Unchanged since it was stored; the stored copy is drawn in its place below.
+            continue;
+        }
         SFTRACE_FORMAT("DrawLayer: %s", layer.name.c_str());
 
         if (kPrintLayerSettings) {
@@ -1082,11 +1151,41 @@ void SkiaRenderEngine::drawLayersInternal(
         }
 
         sk_sp<SkImage> blurInput;
+        if (index == backdropIndex && backdropHit) {
+            SFTRACE_NAME("BackdropReuse");
+            blurInput = mBackdropInputImage;
+            if (blurCompositionLayer == nullptr) {
+                // Drawing straight to the output: put back what the layers below drew.
+                SkAutoCanvasRestore restore(canvas, true);
+                canvas->resetMatrix();
+                SkPaint paint;
+                paint.setBlendMode(SkBlendMode::kSrc);
+                canvas->drawImage(mBackdropInputImage, 0, 0, SkSamplingOptions(), &paint);
+            }
+        } else if (index == backdropIndex && backdropStore) {
+            SFTRACE_NAME("BackdropStore");
+            if (!mBackdropInput || mBackdropInput->imageInfo() != activeSurface->imageInfo() ||
+                mBackdropInput->recordingContext() != activeSurface->recordingContext()) {
+                mBackdropInput = activeSurface->makeSurface(activeSurface->imageInfo());
+            }
+            if (mBackdropInput) {
+                SkCanvas* copyCanvas = mBackdropInput->getCanvas();
+                copyCanvas->restoreToCount(1);
+                SkPaint paint;
+                paint.setBlendMode(SkBlendMode::kSrc);
+                copyCanvas->drawImage(activeSurface->makeTemporaryImage(), 0, 0,
+                                      SkSamplingOptions(), &paint);
+                mBackdropInputImage = mBackdropInput->makeImageSnapshot();
+                mBackdropValid = mBackdropInputImage != nullptr;
+            }
+        }
         if (blurCompositionLayer == &layer) {
             LOG_THREAD_STATE_AND_CRASH_IF(activeSurface == dstSurface);
             LOG_THREAD_STATE_AND_CRASH_IF(canvas == dstCanvas);
 
-            blurInput = activeSurface->makeTemporaryImage();
+            if (!blurInput) {
+                blurInput = activeSurface->makeTemporaryImage();
+            }
 
             // blit the offscreen framebuffer into the destination AHB. This ensures that
             // even if the blurred image does not cover the screen (for example, during
@@ -1211,10 +1310,39 @@ void SkiaRenderEngine::drawLayersInternal(
                     // Result is only valid until the next call to generateTemporaryImage (for a
                     // given BlurFilter). Safe to invalidate after all desired drawBlurRegion
                     // invocations have been made for a particular blurred SkImage.
-                    temporaryBlurredImage =
-                            mBlurFilter->generateTemporaryImage(context, display,
-                                                                layer.backgroundBlurRadius,
-                                                                blurInput, blurRect);
+                    const bool backdropBlur = index == backdropIndex && mBackdropValid &&
+                            (backdropHit || backdropStore);
+                    if (backdropBlur && mBackdropBlurImage &&
+                        mBackdropBlurRadius == layer.backgroundBlurRadius &&
+                        mBackdropBlurRect == blurRect) {
+                        temporaryBlurredImage = mBackdropBlurImage;
+                    } else {
+                        temporaryBlurredImage =
+                                mBlurFilter->generateTemporaryImage(context, display,
+                                                                    layer.backgroundBlurRadius,
+                                                                    blurInput, blurRect);
+                        mBackdropBlurImage = nullptr;
+                        if (backdropBlur && temporaryBlurredImage) {
+                            // Keep a copy: the filter writes its surfaces again for the next blur.
+                            const SkImageInfo info = temporaryBlurredImage->imageInfo();
+                            if (!mBackdropBlur || mBackdropBlur->imageInfo() != info ||
+                                mBackdropBlur->recordingContext() !=
+                                        activeSurface->recordingContext()) {
+                                mBackdropBlur = activeSurface->makeSurface(info);
+                            }
+                            if (mBackdropBlur) {
+                                SkCanvas* copyCanvas = mBackdropBlur->getCanvas();
+                                copyCanvas->restoreToCount(1);
+                                SkPaint paint;
+                                paint.setBlendMode(SkBlendMode::kSrc);
+                                copyCanvas->drawImage(temporaryBlurredImage, 0, 0,
+                                                      SkSamplingOptions(), &paint);
+                                mBackdropBlurImage = mBackdropBlur->makeImageSnapshot();
+                                mBackdropBlurRadius = layer.backgroundBlurRadius;
+                                mBackdropBlurRect = blurRect;
+                            }
+                        }
+                    }
 
                     // Only the shade's backdrop is Liquid Glass; any other window blur, such as
                     // home's wallpaper blur while an app closes, stays a plain blur.
