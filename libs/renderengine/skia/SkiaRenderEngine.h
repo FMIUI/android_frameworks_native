@@ -283,6 +283,15 @@ private:
     sk_sp<SkImage> mBackdropBlurImage;
     uint32_t mBackdropBlurRadius = 0;
     SkRect mBackdropBlurRect = SkRect::MakeEmpty();
+    // Its blur regions' blurs of mBackdropInput, one per radius, over the whole blur rect so
+    // regions that move, such as glass tiles during a shade pull, still find theirs.
+    struct BackdropRegionBlur {
+        uint32_t radius;
+        SkRect rect;
+        sk_sp<SkSurface> surface;
+        sk_sp<SkImage> image;
+    };
+    std::vector<BackdropRegionBlur> mBackdropRegionBlurs;
 
     // Object to capture commands send to Skia.
     std::unique_ptr<SkiaCapture> mCapture;

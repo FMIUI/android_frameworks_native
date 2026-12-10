@@ -1108,6 +1108,7 @@ void SkiaRenderEngine::drawLayersInternal(
         if (!backdropHit) {
             mBackdropValid = false;
             mBackdropBlurImage = nullptr;
+            mBackdropRegionBlurs.clear();
             backdropStore = mLastBackdropKeyValid && mLastBackdropKey == backdropKey;
             if (backdropStore) {
                 mBackdropKey = backdropKey;
@@ -1121,6 +1122,7 @@ void SkiaRenderEngine::drawLayersInternal(
             mLastBackdropKeyValid = false;
             mBackdropValid = false;
             mBackdropBlurImage = nullptr;
+            mBackdropRegionBlurs.clear();
         }
     }
 
@@ -1416,6 +1418,51 @@ void SkiaRenderEngine::drawLayersInternal(
                         SkRect regionsBlurRect = blurRect;
                         if (!regionsBlurRect.intersect(regionsRect)) {
                             continue;
+                        }
+                        if (index == backdropIndex && mBackdropValid &&
+                            (backdropHit || backdropStore)) {
+                            // The input is the kept backdrop: blur all of it once per radius and
+                            // keep that, whatever the regions do afterwards.
+                            sk_sp<SkImage> kept;
+                            for (const auto& entry : mBackdropRegionBlurs) {
+                                if (entry.radius == radius && entry.rect == blurRect) {
+                                    kept = entry.image;
+                                    break;
+                                }
+                            }
+                            if (!kept) {
+                                SFTRACE_NAME("BlurRegionStore");
+                                sk_sp<SkImage> blurred =
+                                        mBlurFilter->generateTemporaryImage(context, display,
+                                                                            radius, blurInput,
+                                                                            blurRect);
+                                if (blurred) {
+                                    sk_sp<SkSurface> surface =
+                                            activeSurface->makeSurface(blurred->imageInfo());
+                                    if (surface) {
+                                        SkPaint copyPaint;
+                                        copyPaint.setBlendMode(SkBlendMode::kSrc);
+                                        surface->getCanvas()->drawImage(blurred, 0, 0,
+                                                                        SkSamplingOptions(),
+                                                                        &copyPaint);
+                                        kept = surface->makeImageSnapshot();
+                                        if (mBackdropRegionBlurs.size() >= 4) {
+                                            mBackdropRegionBlurs.erase(
+                                                    mBackdropRegionBlurs.begin());
+                                        }
+                                        mBackdropRegionBlurs.push_back(
+                                                {radius, blurRect, surface, kept});
+                                    } else {
+                                        kept = blurred;
+                                    }
+                                }
+                            }
+                            if (kept) {
+                                for (const BlurRegion& region : regions) {
+                                    drawRegion(kept, blurRect, region);
+                                }
+                                continue;
+                            }
                         }
                         {
                             SFTRACE_NAME("BlurRegion");
